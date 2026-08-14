@@ -1,0 +1,94 @@
+name: 'cube-manifest deploy'
+description: >
+  Build, deploy, and verify a cube-manifest app on a self-hosted k3s cluster.
+  Runs cube build -> cube apply -> kubectl rollout -> post-deploy health
+  checks, as one reusable step instead of hand-copying the same four steps
+  into every repo's own workflow. Assumes the calling job already checked
+  out the app's code at a path matching `app_name` (see README), and that
+  the runner it executes on already has `cube`/`kubectl` on PATH and a
+  working kubeconfig - this action does not install or configure either.
+
+inputs:
+  app_name:
+    description: >
+      The app's name - must match both the app.yml directory name under
+      apps_dir AND the checkout path used in the calling workflow's own
+      actions/checkout step.
+    required: true
+  apps_dir:
+    description: >
+      Directory containing <app_name>/app.yml. Defaults to the workspace
+      root, matching a checkout done with `path: <app_name>`.
+    required: false
+    default: ${{ github.workspace }}
+  deployment_name:
+    description: 'k8s Deployment name to roll out. Defaults to app_name.'
+    required: false
+    default: ''
+  namespace:
+    description: 'k8s namespace the app is deployed in.'
+    required: false
+    default: 'dev'
+  rollout_timeout:
+    description: 'kubectl rollout status timeout.'
+    required: false
+    default: '120s'
+  health_check_urls:
+    description: >
+      Comma-separated URLs that must return HTTP 200 after deploy. Leave
+      empty to skip this check entirely.
+    required: false
+    default: ''
+
+runs:
+  using: 'composite'
+  steps:
+    - name: cube build
+      shell: bash
+      run: cube build "${{ inputs.app_name }}" --apps-dir "${{ inputs.apps_dir }}"
+
+    - name: cube apply
+      shell: bash
+      run: cube apply "${{ inputs.app_name }}" --apps-dir "${{ inputs.apps_dir }}" --yes
+
+    - name: Roll out and wait
+      shell: bash
+      run: |
+        set -euo pipefail
+        DEPLOY_NAME="${{ inputs.deployment_name }}"
+        if [ -z "$DEPLOY_NAME" ]; then DEPLOY_NAME="${{ inputs.app_name }}"; fi
+        NS="${{ inputs.namespace }}"
+
+        kubectl rollout restart "deployment/$DEPLOY_NAME" -n "$NS"
+
+        # Scale-to-zero apps (min_replicas: 0) can be sitting at 0 replicas
+        # right now - `rollout status` on a 0-replica Deployment has nothing
+        # to actually wait for. imagePullPolicy: Always (required on every
+        # scale-to-zero app.yml) means the NEXT cold start picks up the
+        # freshly-pushed image on its own, so this is a deliberate skip, not
+        # a gap.
+        CURRENT_REPLICAS=$(kubectl get "deployment/$DEPLOY_NAME" -n "$NS" -o jsonpath='{.spec.replicas}')
+        if [ "$CURRENT_REPLICAS" -gt 0 ]; then
+          kubectl rollout status "deployment/$DEPLOY_NAME" -n "$NS" --timeout="${{ inputs.rollout_timeout }}"
+        else
+          echo "deployment/$DEPLOY_NAME is currently scaled to 0 - skipping rollout-status wait (next cold start pulls the new image via imagePullPolicy: Always)."
+        fi
+
+    - name: Verify health check URLs
+      shell: bash
+      run: |
+        set -euo pipefail
+        urls="${{ inputs.health_check_urls }}"
+        if [ -z "$urls" ]; then
+          echo "No health_check_urls provided - skipping."
+          exit 0
+        fi
+        IFS=',' read -ra URL_ARR <<< "$urls"
+        for url in "${URL_ARR[@]}"; do
+          code=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 30 "$url")
+          echo "$url -> $code"
+          if [ "$code" != "200" ]; then
+            echo "::error::$url returned $code, expected 200"
+            exit 1
+          fi
+        done
