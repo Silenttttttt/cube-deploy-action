@@ -1,9 +1,10 @@
 # cube-deploy-action
 
 A reusable GitHub Action for deploying [cube-manifest](https://github.com/Silenttttttt/Cubernetes)
-apps to a self-hosted k3s cluster. Wraps `cube build` -> `cube apply` ->
-`kubectl rollout` -> post-deploy health checks as a single step, so every
-app repo's own workflow doesn't have to hand-copy the same four steps.
+apps to a self-hosted k3s cluster. Wraps `cube ship` (cube-manifest's own
+build -> apply -> rollout restart/wait, composed into one command) plus a
+post-deploy health check as a single step, so every app repo's own
+workflow doesn't have to hand-copy the same steps.
 
 This only covers the **deploy** half of CI/CD. Tests stay in each app's own
 workflow, since test tooling genuinely differs per app (a Node/Postgres
@@ -45,10 +46,13 @@ jobs:
 |---------------------|----------|----------------------|-------------|
 | `app_name`          | yes      | -                    | Must match both the checkout `path` and the `apps/<app_name>/app.yml` directory name. |
 | `apps_dir`           | no       | `github.workspace`   | Directory containing `<app_name>/app.yml`. |
-| `deployment_name`    | no       | `app_name`           | k8s Deployment name to roll out, if it differs from `app_name`. |
-| `namespace`          | no       | `dev`                | k8s namespace. |
-| `rollout_timeout`    | no       | `120s`               | `kubectl rollout status` timeout. |
+| `rollout_timeout`    | no       | `120s`               | `kubectl rollout status` timeout, forwarded to `cube ship --rollout-timeout`. |
 | `health_check_urls`  | no       | (none, skipped)      | Comma-separated URLs that must return HTTP 200 after deploy. |
+
+No `deployment_name`/`namespace` overrides - `cube ship` always derives the
+k8s resource name and namespace from the app's own `app.yml` (same as
+every other cube-manifest command), and no real caller of this action has
+ever actually needed to override either.
 
 ## Scale-to-zero apps
 
